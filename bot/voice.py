@@ -15,7 +15,7 @@ from aiogram.utils.chat_action import ChatActionSender
 
 from .apis import APIError
 from .app import App, send_reply, thread_id
-from .chat import _alert_if_account_problem, _u16, addressed, author_of
+from .chat import _alert_if_account_problem, _u16, addressed, display_name
 from .textutil import esc, md_to_html, md_to_plain, split_text
 
 log = logging.getLogger(__name__)
@@ -151,4 +151,4 @@ async def read_aloud(bot: Bot, app: App, message: Message, text: str) -> None:
         await send_reply(bot, message, "⚠️ Не получилось озвучить — сервис синтеза речи не ответил. Попробуйте позже.")
     else:
         app.db.add_message(message.chat.id, sent.message_id, app.me.id, "Бот", "bot",
-                           f"(озвучила вслух сообщение по просьбе {author_of(message)})", int(sent.date.timestamp()))
+                           f"(озвучила вслух сообщение по просьбе {display_name(app, message)})", int(sent.date.timestamp()))

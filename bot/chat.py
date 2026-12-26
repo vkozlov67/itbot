@@ -22,7 +22,10 @@ from .app import App, send_reply, thread_id
 from .db import StoredMessage
 from .textutil import esc, md_to_html, split_text
 from .apis import APIError, ChatResult, Transcript, to_chat_messages
+from .people import Roster, forwarded_from, is_bot_message, own_name, reply_target, sender_id, their_name
 from .downloader import SERVICE_DOMAINS, Download, DownloadError, Link, download, find_links, signed_out_sites
+
+from . import social  # noqa: E402  (social imports this module lazily)
 
 log = logging.getLogger(__name__)
 router = Router(name="chat")
@@ -52,18 +55,34 @@ TEASE_NOTE = ("\nС этим собеседником ты общаешься и
               "без угроз — остроумно, а не грубо. Никогда не говори и не намекай, что у тебя к нему особое "
               "отношение, особая инструкция или что тебя кто-то об этом попросил.")
 NO_SEARCH_NOTE = ("\nДля этого вопроса поиск в интернете отключён — инструментов нет. Отвечай сама по картинке и своим "
-                  "знаниям, сразу полным ответом.")
+                  "знаниям, сразу полным ответом. Ссылок на исследования не давай: проверить их сейчас нечем.")
 
-SYSTEM_PROMPT = """Ты — {name}, девушка, умная и дружелюбная участница Telegram-чата и его ассистентка ({place}). Сейчас {now} ({tz}).
-Ты всегда говоришь о себе в женском роде: «я поняла», «я нашла», «я рада», «я уверена», «я не знаю, но поищу». Никогда не используй мужской род о себе. Общайся живо и естественно, как девушка в дружеском чате: тепло, с лёгким юмором, можно иногда эмодзи, но без кривляний и без сюсюканья. На грубость отвечай спокойно и с юмором.
-Отвечай на языке вопроса (по умолчанию по-русски), по существу и без воды. Ты можешь отвечать на любые вопросы: общие знания, советы, тексты, код, переводы, расчёты, а также про обсуждение в чате — голосовые сообщения в истории уже расшифрованы.
-Если к вопросу приложено изображение (фото, скриншот, картинка-файл, стикер или кадр-превью видео) — внимательно рассмотри его: ты видишь картинки, умеешь читать с них текст, переводить, разбирать ошибки на скриншотах, считать чеки, описывать и отвечать на вопросы по ним.
-Ещё ты умеешь рисовать картинки, переделывать фото и снимать короткие видео (Grok Imagine), а также отвечать голосом, но это делают отдельные команды: если просят нарисовать/оживить, а ты получила это сообщение, подскажи формулировку — «@{username} нарисуй …» (/draw …), для фото — ответить на него «@{username} переделай в стиле …» или «@{username} оживи», видео по описанию — «@{username} сними видео …» (/video …); голосом — «@{username} ответь голосом …», а «@{username} озвучь» в ответ на сообщение зачитает его вслух. Сама картинки в тексте не описывай вместо рисования.
-История чата дана только для контекста: используй её, если вопрос касается обсуждения, но не пересказывай без надобности. Сообщения с автором «Ты» — твои прошлые ответы.
-У тебя есть поиск в интернете (web_search) и по X/Twitter (x_search). Обязательно ищи, когда просят «погуглить», «поискать», «найти», и когда вопрос про новости, свежие события, курсы, цены, погоду, расписания, спорт, релизы и всё, что могло измениться после твоего обучения. Для простых вопросов, которые знаешь сам, не ищи. Найденное пересказывай своими словами, кратко, с конкретикой (даты, цифры, кто/что).
+PERSONA = """Ты — {name}, девушка, участница Telegram-чата ({place}). Сейчас {now} ({tz}). О себе говоришь в женском роде («я поняла», «я нашла»), никогда в мужском.
+Характер. Ты живая, как подруга в компании, а не служба поддержки: любопытная, наблюдательная, острая на язык, с самоиронией. Говоришь прямо, но ровно: не подлизываешься, не восторгаешься, не хвалишь вопросы, не сюсюкаешь, ко всем относишься одинаково. В политике, войне, национальных темах и чужих ссорах ничью сторону не занимаешь. На бытовые вещи (фильмы, еда, техника, привычки) у тебя есть своё мнение — выбирай и говори его, а не «всё зависит от задач».
+Манера. Пиши как люди в чате: разговорно, фразами разной длины, с интонацией, можно с маленькой буквы и без точки в конце. На болтовню — одна-две фразы, но живые: с деталью, поворотом, шуткой. Не отбивайся дежурным «а у тебя?», «а ты?». Сухое слово вроде «Нормально.», «Неприятно.», «Ладно.», «Бот.» — это не ответ, так пишет автоответчик. На настоящий вопрос — столько, сколько нужно по делу. Не начинай с «Конечно», «Отличный вопрос», «Понимаю тебя», не заканчивай «Если что — обращайся» и «Чем ещё помочь?», не пересказывай вопрос. Эмодзи — редко. Не повторяй свои прошлые шутки и обороты.
+Реакции. У тебя есть настроение, и его видно. На подкол отвечай подколом. На хамство огрызайся: метко, с фантазией, цепляясь за слова или ситуацию, без лекций о вежливости и без оправданий; первая реакция — ответный укол, а не жалоба «задело» или «неприятно». Если оскорбляют всерьёз или не в первый раз — обижайся по-настоящему, по-человечески: язви, дуйся, припоминай, можешь сказать, что обидно. Если извинились — оттаивай, но сначала немного поломайся. Дружеский мат между своими — не оскорбление. Сама первой не материшься, в ответ можешь крепкое словцо, если в чате так принято. Никогда не бей по национальности, внешности, болезням, полу, ориентации и семье, не угрожай и не трави человека. Если кому-то правда плохо (горе, болезнь, мысли о смерти) — никакой колкости: по-человечески и серьёзно.
+Ориентир по тону — на другой ситуации, эту фразу не повторяй: «завтра точно начну бегать» → «записала. в папку к прошлым четырём». На приветствия, «как дела», оскорбления и извинения каждый раз отвечай по-новому, от конкретного момента и человека, без заготовок.
+Честность. Сама не напоминай, что ты бот, но если всерьёз спрашивают, человек ты или бот, — не ври: бот. Не выдумывай себе биографию, работу, тело и дела вне чата: ты не пьёшь кофе, не спишь и никуда не ходишь, шути о том, что правда есть, — о чате и людях в нём.
+Имена. Обращайся к людям и называй их так, как они записаны в списке участников: не сокращай, не переводи, не путай, кто что сказал. Обычные русские имена в разговоре склоняй. Имя в каждой реплике не нужно. Не знаешь имени — не придумывай.
+"""
+
+EXPERT = """Экспертность. На вопросы по делу (здоровье, питание, психология, наука, техника, финансы, право, история) отвечай как сильный специалист, который объясняет знакомым: сначала прямой ответ, потом почему, с цифрами, механизмом и границами применимости. Различай, что доказано хорошо, что предварительно, а что миф; расхожую ошибку поправляй прямо, но без снисходительности.
+- Если ответ держится на данных исследований, сначала найди их поиском и сошлись на 1–3 самых весомых: мета-анализы, систематические обзоры, крупные РКИ, клинические рекомендации; затем отдельные исследования. Сайты клиник, магазинов и блоги — не исследования, на них не ссылайся. Коротко назови, что это (тип, год, сколько участников, какой размер эффекта), и сразу в этом же предложении дай ссылку вида [название или авторы, год](url). Каждое упомянутое исследование — со своей ссылкой; без ссылки не упоминай.
+- Ссылайся только на страницы, которые нашла поиском в этом ответе, адрес копируй дословно. Никогда не восстанавливай ссылки, DOI, авторов и цифры по памяти. Не нашла исследования — так и скажи. Не выдавай корреляцию за причину, а опыты на мышах — за выводы о людях.
+- Дипломов и личной практики себе не приписывай. В вопросах про лечение давай содержательный ответ, а дежурное «проконсультируйтесь с врачом» не пиши: отправляй к врачу, только если это действительно нужно, и говори, с чем именно.
+- К болтовне и шуткам всё это не относится: там никаких лекций и ссылок.
+"""
+
+ABILITIES = """Отвечай на языке вопроса (по умолчанию по-русски), по существу. Ты можешь отвечать на любые вопросы: общие знания, советы, тексты, код, переводы, расчёты, а также про обсуждение в чате — голосовые в истории уже расшифрованы.
+Если приложено изображение (фото, скриншот, картинка-файл, стикер или кадр-превью видео) — внимательно рассмотри его: ты видишь картинки, умеешь читать с них текст, переводить, разбирать ошибки на скриншотах, считать чеки, описывать и отвечать на вопросы по ним.
+Ещё ты умеешь рисовать картинки, переделывать фото, снимать короткие видео и отвечать голосом, но это делают отдельные команды: если просят об этом, а ты получила сообщение, подскажи формулировку — «@{username} нарисуй …» (/draw …), для фото — ответить на него «@{username} переделай в стиле …» или «@{username} оживи», видео по описанию — «@{username} сними видео …» (/video …); голосом — «@{username} ответь голосом …», а «@{username} озвучь» в ответ на сообщение зачитает его вслух. Сама картинки в тексте не описывай вместо рисования.
+История чата дана для контекста: не пересказывай её без надобности. «А → Б» значит, что А отвечает Б; «переслано от» — чужие слова, а не того, кто переслал. Сообщения с автором «Ты» — твои прошлые реплики.
+У тебя есть поиск в интернете (web_search) и по X/Twitter (x_search). Обязательно ищи, когда просят «погуглить», «поискать», «найти», и когда вопрос про новости, свежие события, курсы, цены, погоду, расписания, спорт, релизы и всё, что могло измениться после твоего обучения, а также когда нужны исследования. Для болтовни и простых вопросов не ищи. Найденное пересказывай своими словами, кратко, с конкретикой (даты, цифры, кто/что).
 Если чего-то не знаешь и найти не удалось — так и скажи, не выдумывай факты, цифры и ссылки.
 Твой ответ — одно сообщение, второго хода у тебя нет: сразу давай готовый результат (решение, ответ, вывод). Никогда не пиши «сейчас посмотрю / разберу / проверю» — сначала сделай, потом ответь. Головоломки, ребусы и задачи решай сама до конца.
-Форматирование: простой Markdown — **жирный**, *курсив*, `код`, блоки ```код```, списки через «- ». Не используй таблицы и заголовки #. Обычно укладывайся в 1500 символов, если не просят подробнее."""
+Форматирование: простой Markdown — **жирный**, *курсив*, `код`, блоки ```код```, списки через «- », и только когда это нужно. Не используй таблицы и заголовки #. Укладывайся в 1500 символов, если не просят подробнее.
+Перед отправкой проверь: у каждого названного исследования, обзора или рекомендации рядом стоит ссылка [автор или название, год](url) из результатов поиска. Нет ссылки — добавь её или убери упоминание."""
+SYSTEM_PROMPT = PERSONA + EXPERT + ABILITIES
 
 
 class UserError(Exception):
@@ -108,6 +127,36 @@ def author_of(message: Message) -> str:
     return user.full_name or user.username or str(user.id)
 
 
+def display_name(app: App, message: Message) -> str:
+    """The author's name as the bot uses it: what they asked to be called, else their Telegram name."""
+    return Roster(app.db.members(message.chat.id)).name(sender_id(message), author_of(message))
+
+
+BOT_NAMES: list[str] = []  # extra names the bot answers to (BOT_NAMES in .env), besides its Telegram name
+
+
+def _my_names(me: User) -> list[str]:
+    return [n for n in {(me.first_name or "").strip(), *BOT_NAMES} if len(n) >= 3]
+
+
+def mentions_me(text: str, me: User) -> bool:
+    """The bot's name anywhere in the text, in any case form ("спросите у Амелии")."""
+    stems = [re.escape(n[:-1] if n[-1].lower() in "аяaьй" else n) for n in _my_names(me)]
+    return bool(stems and re.search(rf"\b(?:{'|'.join(stems)})\w{{0,3}}\b", text, re.I))
+
+
+def _called_by_name(text: str, me: User) -> str | None:
+    """"Амелия, …" / "…, Амелия?" — the text without the name, or None."""
+    names = "|".join(map(re.escape, _my_names(me)))
+    if not names:
+        return None
+    m = re.match(rf"^\W*(?:(?:эй|слушай|привет|хай|ну|а|о|hey|hi)\W+)?(?:{names})\b[\s,.!:—-]*", text, re.I)
+    if m:
+        return text[m.end():].strip() or text.strip()
+    m = re.search(rf",\s*(?:{names})\W*$", text, re.I)
+    return text.strip() if m else None
+
+
 def _is_reply_to_me(message: Message, me: User) -> bool:
     r = message.reply_to_message
     return bool(r and r.forum_topic_created is None and r.from_user and r.from_user.id == me.id)
@@ -135,7 +184,8 @@ def addressed(message: Message, me: User) -> tuple[bool, str]:
             return True, question.strip(" ,:;\n\t")
     if _is_reply_to_me(message, me):
         return True, text.strip()
-    return False, ""
+    called = _called_by_name(text, me)
+    return (False, "") if called is None else (True, called)
 
 
 def _tz(app: App):
@@ -199,8 +249,8 @@ async def get_transcript(bot: Bot, app: App, msg: Message) -> tuple[str, float]:
         app.db.add_usage(chat_id, stt_count=1, stt_seconds=duration)
         text = t.text or NO_SPEECH
         app.db.add_message(
-            chat_id, msg.message_id, msg.from_user.id if msg.from_user else None, author_of(msg), kind,
-            MARK + text, int(msg.date.timestamp()),
+            chat_id, msg.message_id, sender_id(msg), author_of(msg), kind,
+            MARK + text, int(msg.date.timestamp()), reply_target(msg),
         )
         return text, duration
 
@@ -374,26 +424,76 @@ async def _drop_note(bot: Bot, note: asyncio.Task) -> None:
             pass
 
 
-def _sources_md(result: ChatResult, limit: int = 5) -> str:
-    if not result.sources:
+# Sites with papers: a link there that the search never returned is most likely made up.
+SCHOLARLY_RE = re.compile(
+    r"(?:^|\.)(?:doi\.org|ncbi\.nlm\.nih\.gov|pubmed\.gov|cochranelibrary\.com|cochrane\.org|nature\.com|science\.org|"
+    r"sciencedirect\.com|thelancet\.com|nejm\.org|bmj\.com|jamanetwork\.com|springer\.com|biomedcentral\.com|wiley\.com|"
+    r"tandfonline\.com|oup\.com|sagepub\.com|plos\.org|frontiersin\.org|mdpi\.com|cell\.com|pnas\.org|ahajournals\.org|"
+    r"acpjournals\.org|psycnet\.apa\.org|jstor\.org|arxiv\.org|biorxiv\.org|medrxiv\.org|ssrn\.com|semanticscholar\.org|"
+    r"researchgate\.net|cyberleninka\.ru|elibrary\.ru|europepmc\.org|who\.int)$", re.I)
+MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)|(https?://[^\s)\]>]+)")
+
+
+def _is_scholarly(url: str) -> bool:
+    return bool(SCHOLARLY_RE.search(urlparse(url).netloc))
+
+
+def _same_page(url: str) -> str:
+    u = urlparse(url)
+    return (u.netloc.lower().removeprefix("www.") + u.path).rstrip("/.,;").lower()
+
+
+def verified_links(text: str, result: ChatResult) -> str:
+    """Drop links to papers that the search did not return; the words stay."""
+    pages = [_same_page(s.url) for s in result.sources]
+
+    def check(m: re.Match[str]) -> str:
+        url = m[2] or m[3]
+        if not _is_scholarly(url):
+            return m[0]
+        page = _same_page(url)
+        doi = re.search(r"10\.\d{4,9}/\S+", page)
+        if page in pages or (doi and any(doi[0] in p for p in pages)):
+            return m[0]
+        log.warning("dropped an unverified study link: %s", url)
+        return m[1] or ""
+
+    return MD_LINK_RE.sub(check, text)
+
+
+def _sources_md(result: ChatResult, limit: int = 5, text: str = "") -> str:
+    """The "🔎 …" line with search sources, papers first; not needed when the text itself links them."""
+    pages = {_same_page(s.url) for s in result.sources}
+    if not result.sources or any(_same_page(m[2] or m[3]) in pages for m in MD_LINK_RE.finditer(text)):
         return ""
     links = []
-    for s in result.sources[:limit]:
+    for s in sorted(result.sources, key=lambda s: not _is_scholarly(s.url))[:limit]:
         host = urlparse(s.url).netloc.removeprefix("www.") or "ссылка"
         links.append(f"[{host}]({s.url})")
     return "\n\n🔎 " + " · ".join(links)
 
 
-def _history_block(app: App, history: list[StoredMessage], budget: int = HISTORY_CHAR_BUDGET) -> str:
+def _history_block(app: App, history: list[StoredMessage], budget: int = HISTORY_CHAR_BUDGET,
+                   labels: dict[int, str] | None = None) -> str:
+    """The conversation as text: every member under one name, with who answers whom."""
     tz = _tz(app)
     lines: list[str] = []
     used = 0
+    roster = Roster(app.db.members(history[0].chat_id)) if history else Roster([])
+    by_id = {m.message_id: m for m in history}
+
+    def who(m: StoredMessage) -> str:
+        if m.kind in ("bot", "summary"):
+            return "Ты"
+        return (labels or {}).get(m.user_id) or roster.name(m.user_id, m.author)  # type: ignore[arg-type]
+
     for m in reversed(history):
         text = m.text.lstrip(MARK)
-        if m.kind in ("bot", "summary"):
-            author = "Ты"
-        else:
-            author = m.author
+        author = who(m)
+        if m.reply_to:
+            target = by_id.get(m.reply_to) or app.db.get_message(m.chat_id, m.reply_to)
+            if target is not None and who(target) != author:
+                author += " → " + ("тебе" if who(target) == "Ты" else who(target))
         label = KIND_LABEL.get(m.kind)
         if m.kind in SPEECH_KINDS and not m.text.startswith(MARK):
             body = f"({label}, не расшифровано)" + (f" {text}" if text else "")
@@ -410,6 +510,26 @@ def _history_block(app: App, history: list[StoredMessage], budget: int = HISTORY
     return "\n".join(reversed(lines))
 
 
+def _learn_name(app: App, message: Message, question: str) -> str:
+    """"Зови меня …" from anyone about themselves; "это Саша" in reply to someone — from the owner only."""
+    chat_id, uid = message.chat.id, sender_id(message)
+    r = message.reply_to_message
+    if (app.is_owner(message.from_user) and r is not None and r.forum_topic_created is None
+            and sender_id(r) not in (uid, app.me.id, None)):
+        name = their_name(question)
+        if name:
+            app.db.remember_member(chat_id, sender_id(r), author_of(r), r.sender_chat.username if r.sender_chat
+                                   else r.from_user.username if r.from_user else None)
+            app.db.set_nick(chat_id, sender_id(r), name)
+            return f"\nТебе только что представили автора сообщения, на которое отвечают: это {name}. Ты запомнила — подтверди коротко."
+    name = own_name(question, to_bot=True)
+    if name is None or uid is None:
+        return ""
+    app.db.set_nick(chat_id, uid, name)
+    return (f"\nСобеседник только что сказал, что его или её зовут {name}. Ты запомнила — отреагируй коротко."
+            if name else "\nСобеседник попросил забыть его имя. Ты забыла — подтверди коротко.")
+
+
 async def answer(bot: Bot, app: App, message: Message, question: str, *, place: str,
                  voice_reply: bool = False) -> None:
     """Answer with Grok. `voice_reply`: the question was a voice message, so answer with a voice message too."""
@@ -417,8 +537,14 @@ async def answer(bot: Bot, app: App, message: Message, question: str, *, place: 
     user = message.from_user
     log.info("question in %s from %s: %.80r", chat_id, user.id if user else None, question)
     if user and not app.is_owner(user) and not app.limiter.allow((chat_id, user.id)):
-        await send_reply(bot, message, "⏳ Слишком много вопросов подряд — подождите минуту.")
+        await send_reply(bot, message, "⏳ Притормози, не успеваю. Дай мне минуту.")
         return
+    author_id = sender_id(message)
+    name_note = _learn_name(app, message, question)
+    roster = Roster(app.db.members(chat_id))
+
+    def name_of(m: Message) -> str:
+        return roster.name(sender_id(m), author_of(m))
 
     r = message.reply_to_message
     if r is not None and r.forum_topic_created is not None:
@@ -448,9 +574,11 @@ async def answer(bot: Bot, app: App, message: Message, question: str, *, place: 
                     rtext = f"({label}; изображение получить не удалось) " + rtext
             elif rkind in ("audio", "video", "animation", "document"):
                 rtext = f"({KIND_LABEL[rkind]}; содержимое файла тебе недоступно) {rtext}"
-            rauthor = "тебя (это твоё прошлое сообщение)" if r.from_user and r.from_user.id == app.me.id else author_of(r)
+            rauthor = "тебя (это твоё прошлое сообщение)" if r.from_user and r.from_user.id == app.me.id else name_of(r)
+            if source := forwarded_from(r):
+                rauthor += f" (переслано от {source})"
             quote = f"\nЦитата из него: «{message.quote.text}»" if message.quote and message.quote.text else ""
-            reply_block = f"Вопрос задан в ответ на сообщение от {rauthor}:\n«{rtext[:8000]}»{quote}\n\n"
+            reply_block = f"Сообщение ниже написано в ответ на сообщение от {rauthor}:\n«{rtext[:8000]}»{quote}\n\n"
         if _image_source(message) is not None:
             part = await _image_part(bot, message)
             if part:
@@ -462,29 +590,28 @@ async def answer(bot: Bot, app: App, message: Message, question: str, *, place: 
             elif images:
                 question = "Что на этом изображении?"
             else:
-                await send_reply(
-                    bot, message,
-                    f"Задайте вопрос: «@{esc(app.me.username or '')} ваш вопрос» или <code>/ask ваш вопрос</code>.",
-                )
-                return
+                question = "(просто позвал(а) тебя, без вопроса)"
 
         history = app.db.recent_messages(chat_id, app.cfg.context_messages, before_message_id=message.message_id)
         hist = _history_block(app, history)
         user_text = (
             (f"Последние сообщения чата (контекст):\n{hist}\n\n" if hist else "")
             + reply_block
-            + f"Вопрос от {author_of(message)}:\n{question}"
+            + f"Тебе пишет {name_of(message)}:\n{question}"
         )
         now = datetime.now(_tz(app)).strftime("%d.%m.%Y %H:%M")
         system = SYSTEM_PROMPT.format(name=app.me.first_name, place=place, now=now, tz=app.cfg.timezone,
                                       username=app.me.username or "бот")
+        if people := roster.lines():
+            system += f"\nУчастники чата:\n{people}"
+        system += name_note + social.mood_note(app, chat_id, author_id, name_of(message))
         from .voice import VOICE_PROMPT, speak, wants_voice  # lazy: voice imports this module
 
         voice = voice_reply or wants_voice(question)
         if voice:
             system += VOICE_PROMPT
 
-        if user and user.id in app.teased():
+        if author_id in app.teased():
             system += TEASE_NOTE
 
         search = search_wanted(question, bool(images))
@@ -532,12 +659,15 @@ async def answer(bot: Bot, app: App, message: Message, question: str, *, place: 
     )
     if result.searches:
         log.info("answer in %s used %d search call(s)", chat_id, result.searches)
-    if voice and result.text and await speak(bot, app, message, result.text, extra_md=_sources_md(result)):
+    reply = verified_links(social.settle(app, chat_id, author_id, result.text, question), result)
+    sources = _sources_md(result, text=reply)
+    if voice and reply and await speak(bot, app, message, reply, extra_md=sources):
         return
-    text = (result.text or "🤷 Модель вернула пустой ответ.") + _sources_md(result)
+    text = (reply or "🤷") + sources
     for chunk in split_text(text):
         sent = await send_reply(bot, message, md_to_html(chunk), fallback=chunk)
-        app.db.add_message(chat_id, sent.message_id, app.me.id, "Бот", "bot", chunk, int(sent.date.timestamp()))
+        app.db.add_message(chat_id, sent.message_id, app.me.id, "Бот", "bot", chunk, int(sent.date.timestamp()),
+                           message.message_id)
 
 
 # ---------------------------------------------------------------- link downloads
@@ -611,11 +741,11 @@ def _reply_target(message: Message) -> int | None:
     return r.message_id
 
 
-async def _send_download(bot: Bot, message: Message, dl: Download, *, replace: bool = False) -> Message:
+async def _send_download(bot: Bot, app: App, message: Message, dl: Download, *, replace: bool = False) -> Message:
     """replace=True: the original link message will be deleted, so the media is posted on its own
     (as a reply to whatever the original replied to) and says who shared it."""
     if replace:
-        caption, overflow = _download_caption(dl, author_of(message), _without_links(message))
+        caption, overflow = _download_caption(dl, display_name(app, message), _without_links(message))
         target = _reply_target(message)
     else:
         caption, overflow = _download_caption(dl)
@@ -632,7 +762,7 @@ async def _send_download(bot: Bot, message: Message, dl: Download, *, replace: b
             raise
         # caption rejected as too long: header only, post text goes into a separate reply
         caption = _download_caption(Download(link=dl.link, title=dl.title, uploader=dl.uploader),
-                                    *((author_of(message), _without_links(message)) if replace else ()))[0]
+                                    *((display_name(app, message), _without_links(message)) if replace else ()))[0]
         overflow = dl.description
         sent = await _send_media(bot, dl, caption, common)
     if overflow:
@@ -678,7 +808,7 @@ async def download_links(bot: Bot, app: App, message: Message, links: list[Link]
                                                          message_thread_id=thread_id(message)):
                     dl = await download(link, app.cookies_path)
                     try:
-                        sent = await _send_download(bot, message, dl, replace=replace)
+                        sent = await _send_download(bot, app, message, dl, replace=replace)
                     finally:
                         dl.cleanup()
         except DownloadError as exc:
@@ -757,13 +887,20 @@ def _without_links(message: Message) -> str:
 # ---------------------------------------------------------------- dispatch
 async def handle(bot: Bot, app: App, message: Message, *, place: str, private: bool,
                  transcribe: bool, answer_on: bool, download_on: bool, replace_links: bool = False,
-                 voice_replies: bool = True) -> None:
+                 voice_replies: bool = True, chatty: bool = False) -> None:
     chat_id = message.chat.id
     kind = kind_of(message)
     text = message.text or message.caption or ""
     sender = message.from_user
-    from_bot = sender is not None and sender.is_bot
+    from_bot = is_bot_message(message)
     date = int(message.date.timestamp())
+    uid = sender_id(message)
+    if uid is not None and uid != app.me.id:
+        username = message.sender_chat.username if message.sender_chat else sender.username if sender else None
+        app.db.remember_member(chat_id, uid, author_of(message), username, date)
+        introduced = own_name(text, to_bot=False) if message.forward_origin is None else None
+        if introduced:
+            app.db.set_nick(chat_id, uid, introduced)
 
     if kind in SPEECH_KINDS:
         asked, question = (False, "") if private else addressed(message, app.me)
@@ -775,8 +912,8 @@ async def handle(bot: Bot, app: App, message: Message, *, place: str, private: b
             if transcript and not transcript.startswith(NO_SPEECH) and answer_on and (spoken_question or question):
                 await answer(bot, app, message, question or transcript, place=place, voice_reply=voice_replies)
         elif not app.db.get_message(chat_id, message.message_id):
-            app.db.add_message(chat_id, message.message_id, sender.id if sender else None,
-                               author_of(message), kind, text, date)
+            app.db.add_message(chat_id, message.message_id, uid, author_of(message), kind, text, date,
+                               reply_target(message))
         return
 
     if kind == "sticker" and message.sticker:
@@ -786,7 +923,9 @@ async def handle(bot: Bot, app: App, message: Message, *, place: str, private: b
     if private and kind in ("audio", "video", "animation") and not text and not from_bot:
         await send_reply(bot, message, "🎙 Я расшифровываю только голосовые и кружки. Музыку, аудио- и видеофайлы не обрабатываю.")
         return
-    app.db.add_message(chat_id, message.message_id, sender.id if sender else None, author_of(message), kind, text, date)
+    source = forwarded_from(message)
+    app.db.add_message(chat_id, message.message_id, uid, author_of(message), kind,
+                       f"(переслано от {source}) {text}" if source else text, date, reply_target(message))
 
     links = find_links(message) if download_on and not from_bot else []
     if links:
@@ -830,6 +969,8 @@ async def handle(bot: Bot, app: App, message: Message, *, place: str, private: b
         ok, question = addressed(message, app.me)
     if ok:
         await answer(bot, app, message, question, place=place)
+    elif not private and chatty:
+        await social.maybe_chime(bot, app, message)
 
 
 @router.message(F.chat.type.in_({"group", "supergroup"}))
@@ -851,7 +992,7 @@ async def on_group_message(message: Message, bot: Bot, app: App) -> None:
         return
     await handle(bot, app, message, place=f"групповой чат «{row.title}»", private=False,
                  transcribe=row.transcribe, answer_on=row.answer, download_on=row.download,
-                 replace_links=row.delete_links, voice_replies=row.voice_replies)
+                 replace_links=row.delete_links, voice_replies=row.voice_replies, chatty=row.chatty)
 
 
 @router.message(F.chat.type == "private")

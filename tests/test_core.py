@@ -597,3 +597,79 @@ def test_xai_transcribe_sends_multipart_with_file_last():
         assert b'name="language"' not in seen["body"] and b'name="format"' not in seen["body"]
 
     asyncio.run(go())
+
+
+def test_names_are_picked_only_from_introductions():
+    from bot.people import own_name, their_name
+
+    assert own_name("меня зовут Дина", to_bot=False) == "Дина"
+    assert own_name("зови меня просто саня, пожалуйста", to_bot=True) == "Саня"
+    assert own_name("забудь моё имя", to_bot=True) == ""
+    for text in ("как меня зовут?", "меня зовут гулять", "меня зовут не Саша", "зови меня Саня"):
+        assert own_name(text, to_bot=False) is None, text
+    assert own_name("зови меня когда закончишь", to_bot=True) is None
+    assert their_name("это Дина") == "Дина" and their_name("её зовут Дина") == "Дина"
+    assert their_name("это смешно") is None and their_name("это кто?") is None
+
+
+def test_same_names_are_told_apart():
+    from bot.people import Member, Roster
+
+    def m(uid, name, username=None, nick=None):
+        return Member(-1, uid, name, username, nick, 0, 0, uid)
+
+    r = Roster([m(1, "Саша", "sasha_a"), m(2, "x", None, "саша"), m(3, "Дина")])
+    assert (r.name(1, ""), r.name(2, ""), r.name(3, "")) == ("Саша (@sasha_a)", "саша #002", "Дина")
+    assert r.name(99, "Новый\nчеловек") == "Новый человек"
+
+
+def test_old_database_learns_its_members(tmp_path):
+    import sqlite3
+    import time
+    from bot.db import Database
+
+    path, now = tmp_path / "old.sqlite3", int(time.time())
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE messages (chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, user_id INTEGER, author TEXT "
+              "NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, date INTEGER NOT NULL, PRIMARY KEY (chat_id, message_id))")
+    c.executemany("INSERT INTO messages VALUES(-5, ?, ?, ?, ?, 'x', ?)", [
+        (1, 7, "Nikita B", "text", now - 50), (2, 7, "Форлорн", "text", now - 10), (3, 1087968824, "Чат", "text", now),
+        (4, 777000, "Канал", "text", now), (5, 42, "Бот", "bot", now)])
+    c.commit()
+    c.close()
+    for _ in range(2):  # the second start changes nothing
+        db = Database(path)
+        assert {m.user_id: m.name for m in db.members(-5)} == {7: "Форлорн", -5: "Чат"}
+        assert db.get_message(-5, 3).user_id == -5
+        db.set_nick(-5, 7, "Никита")
+        db.close()
+    assert Database(path).member(-5, 7).nick == "Никита"
+
+
+def test_made_up_study_links_are_dropped():
+    from bot.apis import ChatResult, Source
+    from bot.chat import _sources_md, verified_links
+
+    r = ChatResult("", 0, 0, sources=(Source("https://blog.example.com/a"),
+                                      Source("https://pubmed.ncbi.nlm.nih.gov/12345/?utm=x"),
+                                      Source("https://www.nature.com/articles/10.1038/s41586-020-1")))
+    text = ("Есть [мета-анализ, 2020](https://pubmed.ncbi.nlm.nih.gov/12345) и [РКИ](https://doi.org/10.1038/s41586-020-1), "
+            "а ещё [Smith, 2019](https://doi.org/10.1000/fake) и [доки](https://docs.python.org/3/).")
+    out = verified_links(text, r)
+    assert "[мета-анализ, 2020](https://pubmed" in out and "[РКИ](https://doi.org" in out and "docs.python.org" in out
+    assert "10.1000/fake" not in out and "Smith, 2019" in out
+    assert _sources_md(r, text=out) == ""  # already linked in the text
+    assert _sources_md(r, text="без ссылок").index("pubmed") < _sources_md(r, text="без ссылок").index("blog")
+
+
+def test_being_called_by_name(monkeypatch):
+    from types import SimpleNamespace
+    from bot import chat
+
+    monkeypatch.setattr(chat, "BOT_NAMES", ["Амелия"])
+    me = SimpleNamespace(first_name="Amelia")
+    assert chat._called_by_name("Амелия, как дела?", me) == "как дела?"
+    assert chat._called_by_name("эй амелия нарисуй кота", me) == "нарисуй кота"
+    assert chat._called_by_name("ты где, Amelia?", me) == "ты где, Amelia?"
+    assert chat._called_by_name("спроси у Амелии", me) is None and chat.mentions_me("спроси у Амелии", me)
+    assert not chat.mentions_me("обычный разговор", me)

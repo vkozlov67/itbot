@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .people import Member, clean_name
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -26,6 +28,7 @@ CREATE TABLE IF NOT EXISTS chats (
     delete_links INTEGER NOT NULL DEFAULT 1,
     weekly_summary INTEGER NOT NULL DEFAULT 0,
     voice_replies INTEGER NOT NULL DEFAULT 1,
+    chatty INTEGER NOT NULL DEFAULT 1,
     added_by   INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -38,7 +41,19 @@ CREATE TABLE IF NOT EXISTS messages (
     kind       TEXT    NOT NULL,
     text       TEXT    NOT NULL,
     date       INTEGER NOT NULL,
+    reply_to   INTEGER,
     PRIMARY KEY (chat_id, message_id)
+);
+CREATE TABLE IF NOT EXISTS members (
+    chat_id   INTEGER NOT NULL,
+    user_id   INTEGER NOT NULL,
+    name      TEXT    NOT NULL,
+    username  TEXT,
+    nick      TEXT,
+    grudge    INTEGER NOT NULL DEFAULT 0,
+    grudge_at INTEGER NOT NULL DEFAULT 0,
+    seen_at   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, message_id);
 CREATE TABLE IF NOT EXISTS usage (
@@ -58,7 +73,9 @@ CREATE TABLE IF NOT EXISTS usage (
 
 ACTIVE_STATUSES = ("creator", "administrator", "member", "restricted")
 CHAT_FLAGS = ("enabled", "transcribe", "answer", "download", "daily_summary", "delete_links", "weekly_summary",
-              "voice_replies")
+              "voice_replies", "chatty")
+ANONYMOUS_ADMIN = 1087968824  # Telegram's technical user behind every anonymous admin
+SERVICE_USERS = (ANONYMOUS_ADMIN, 136817688, 777000)  # … behind channels: many authors under one id
 HISTORY_KEEP = 20000  # per chat, hard cap
 HISTORY_DAYS = 8  # enough for weekly summaries and stats
 
@@ -79,6 +96,7 @@ class ChatRow:
     delete_links: bool = True
     weekly_summary: bool = False
     voice_replies: bool = True
+    chatty: bool = True  # may write unprompted
 
     @property
     def active(self) -> bool:
@@ -98,6 +116,7 @@ class StoredMessage:
     kind: str
     text: str
     date: int
+    reply_to: int | None = None
 
 
 @dataclass(frozen=True)
@@ -130,13 +149,23 @@ class Database:
     def _migrate(self) -> None:
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(chats)")}
         for col, default in (("download", 1), ("daily_summary", 0), ("delete_links", 1), ("weekly_summary", 0),
-                             ("voice_replies", 1)):
+                             ("voice_replies", 1), ("chatty", 1)):
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE chats ADD COLUMN {col} INTEGER NOT NULL DEFAULT {default}")
         usage_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(usage)")}
         for col in ("images", "videos", "tts_count"):
             if col not in usage_cols:
                 self._conn.execute(f"ALTER TABLE usage ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+        if "reply_to" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER")
+            # First start with members: anonymous admins get the group's own id, and everyone seen so far is remembered.
+            self._conn.execute("UPDATE messages SET user_id=chat_id WHERE user_id=?", (ANONYMOUS_ADMIN,))
+            for r in self._conn.execute(
+                "SELECT chat_id, user_id, author, MAX(date) AS seen FROM messages WHERE user_id IS NOT NULL "
+                f"AND kind NOT IN ('bot', 'summary') AND author != 'Бот' AND user_id NOT IN ({','.join('?' * 3)}) "
+                "GROUP BY chat_id, user_id", SERVICE_USERS,
+            ).fetchall():
+                self.remember_member(r["chat_id"], r["user_id"], r["author"], None, r["seen"])
 
     def close(self) -> None:
         self._conn.close()
@@ -175,6 +204,7 @@ class Database:
             delete_links=bool(row["delete_links"]),
             weekly_summary=bool(row["weekly_summary"]),
             voice_replies=bool(row["voice_replies"]),
+            chatty=bool(row["chatty"]),
             added_by=row["added_by"],
         )
 
@@ -244,14 +274,52 @@ class Database:
             else:
                 self._conn.execute(
                     "UPDATE chats SET enabled=?, transcribe=?, answer=?, download=?, daily_summary=?, delete_links=?, "
-                    "weekly_summary=?, voice_replies=? WHERE chat_id=?",
+                    "weekly_summary=?, voice_replies=?, chatty=? WHERE chat_id=?",
                     (int(old.enabled), int(old.transcribe), int(old.answer), int(old.download),
                      int(old.daily_summary), int(old.delete_links), int(old.weekly_summary),
-                     int(old.voice_replies), new_id),
+                     int(old.voice_replies), int(old.chatty), new_id),
                 )
                 self._conn.execute("DELETE FROM chats WHERE chat_id=?", (old_id,))
             self._conn.execute("UPDATE OR IGNORE messages SET chat_id=? WHERE chat_id=?", (new_id, old_id))
             self._conn.execute("DELETE FROM messages WHERE chat_id=?", (old_id,))
+            self._conn.execute("UPDATE OR IGNORE members SET chat_id=?, user_id=CASE user_id WHEN ? THEN ? ELSE user_id END "
+                               "WHERE chat_id=?", (new_id, old_id, new_id, old_id))
+            self._conn.execute("DELETE FROM members WHERE chat_id=?", (old_id,))
+
+    # ---------- members ----------
+    def remember_member(self, chat_id: int, user_id: int, name: str, username: str | None,
+                        seen_at: int | None = None) -> None:
+        """Keep the member's current Telegram name; the name they asked for (`nick`) is never overwritten."""
+        self._conn.execute(
+            "INSERT INTO members(chat_id, user_id, name, username, seen_at) VALUES(?, ?, ?, ?, ?) "
+            "ON CONFLICT(chat_id, user_id) DO UPDATE SET name=excluded.name, username=excluded.username, "
+            "seen_at=MAX(members.seen_at, excluded.seen_at)",
+            (chat_id, user_id, clean_name(name) or username or f"id{user_id}", username, seen_at or int(time.time())),
+        )
+
+    def members(self, chat_id: int) -> list[Member]:
+        rows = self._conn.execute("SELECT * FROM members WHERE chat_id=? ORDER BY seen_at DESC", (chat_id,)).fetchall()
+        return [Member(**dict(r)) for r in rows]
+
+    def member(self, chat_id: int, user_id: int) -> Member | None:
+        r = self._conn.execute("SELECT * FROM members WHERE chat_id=? AND user_id=?", (chat_id, user_id)).fetchone()
+        return Member(**dict(r)) if r else None
+
+    def find_members(self, query: str) -> list[Member]:
+        """Members of any chat by name, asked-for name, @username or id: exact matches first, else partial ones."""
+        q = query.strip().lstrip("@").casefold()
+        if not q:
+            return []
+        people = [Member(**dict(r)) for r in self._conn.execute("SELECT * FROM members ORDER BY seen_at DESC")]
+        keys = [(m, [k.casefold() for k in (m.name, m.nick, m.username, str(m.user_id)) if k]) for m in people]
+        return [m for m, ks in keys if q in ks] or [m for m, ks in keys if any(q in k for k in ks)]
+
+    def set_nick(self, chat_id: int, user_id: int, nick: str | None) -> None:
+        self._conn.execute("UPDATE members SET nick=? WHERE chat_id=? AND user_id=?", (nick or None, chat_id, user_id))
+
+    def set_grudge(self, chat_id: int, user_id: int, level: int) -> None:
+        self._conn.execute("UPDATE members SET grudge=?, grudge_at=? WHERE chat_id=? AND user_id=?",
+                           (level, int(time.time()), chat_id, user_id))
 
     # ---------- message history ----------
     def add_message(
@@ -263,12 +331,13 @@ class Database:
         kind: str,
         text: str,
         date: int | None = None,
+        reply_to: int | None = None,
     ) -> None:
         self._conn.execute(
-            "INSERT INTO messages(chat_id, message_id, user_id, author, kind, text, date) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?) "
+            "INSERT INTO messages(chat_id, message_id, user_id, author, kind, text, date, reply_to) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(chat_id, message_id) DO UPDATE SET text=excluded.text, kind=excluded.kind",
-            (chat_id, message_id, user_id, author, kind, text, date or int(time.time())),
+            (chat_id, message_id, user_id, author, kind, text, date or int(time.time()), reply_to),
         )
         if random.random() < 0.05:
             self._prune(chat_id)
@@ -327,7 +396,9 @@ class Database:
         return self._conn.execute("SELECT COUNT(*) FROM messages WHERE chat_id=?", (chat_id,)).fetchone()[0]
 
     def clear_history(self, chat_id: int) -> None:
+        """Forget the conversation and old grudges; names stay."""
         self._conn.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
+        self._conn.execute("UPDATE members SET grudge=0 WHERE chat_id=?", (chat_id,))
 
     # ---------- usage ----------
     def add_usage(

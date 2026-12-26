@@ -20,6 +20,7 @@ from aiogram.types import (
 
 from .app import App
 from .db import ChatRow
+from .people import Roster, clean_name
 from .textutil import esc, fmt_duration, fmt_tokens
 from .apis import APIError
 from .downloader import SERVICES, cookie_domains, looks_like_cookies, merge_cookies, signed_out_sites
@@ -38,7 +39,7 @@ class Panel(CallbackData, prefix="p"):
 
 FLAG_LABELS = {"enabled": "Бот", "transcribe": "Расшифровка", "answer": "Ответы", "download": "Скачивание",
                "daily_summary": "Итоги дня", "delete_links": "Удаление ссылок", "weekly_summary": "Итоги недели",
-               "voice_replies": "Голосом на голосовые"}
+               "voice_replies": "Голосом на голосовые", "chatty": "Пишет сама"}
 WEEKDAYS_ON = ("по понедельникам", "по вторникам", "по средам", "по четвергам", "по пятницам", "по субботам",
                "по воскресеньям")
 
@@ -237,11 +238,38 @@ async def chat_view(bot: Bot, app: App, chat_id: int) -> tuple[str, InlineKeyboa
         [flip(f"📅 Итоги недели {WEEKDAYS_ON[app.cfg.weekly_day]}: {'вкл' if row.weekly_summary else 'выкл'}",
               "weekly_summary")],
         [flip(f"🗣 Отвечать голосом на голосовые: {'вкл' if row.voice_replies else 'выкл'}", "voice_replies")],
+        [flip(f"💭 Пишет сама, без вызова: {'вкл' if row.chatty else 'выкл'}", "chatty")],
+        [btn("👥 Имена участников", a="names", c=row.chat_id)],
         [btn("🧹 Очистить память", a="clr", c=row.chat_id)],
         [btn("🚪 Выйти из чата", a="leave", c=row.chat_id)],
         [btn("« Назад", a="home")],
     ]
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+NAME_HELP = (
+    "Имя можно задать тремя способами:\n"
+    "• человек сам пишет боту «зови меня Саша»;\n"
+    "• вы отвечаете в чате на его сообщение: «@бот это Саша»;\n"
+    "• здесь, в личке: <code>/name кто = Саша</code> (кто — имя, @username или ID; пустое имя после «=» сбрасывает)."
+)
+
+
+def names_view(app: App, row: ChatRow) -> tuple[str, InlineKeyboardMarkup]:
+    people = app.db.members(row.chat_id)
+    roster = Roster(people)
+    lines = [f"<b>👥 {esc(row.title)}</b>", "Так бот называет людей в ответах и сводках:", ""]
+    for m in people[:50]:
+        extra = [f"@{m.username}"] if m.username else []
+        if m.nick:
+            extra.append(f"в Telegram «{m.name}»")
+        if m.user_id == m.chat_id:
+            extra.append("анонимный админ")
+        lines.append(f"• <b>{esc(roster.names[m.user_id])}</b>" + (f" — {esc(', '.join(extra))}" if extra else ""))
+    if len(people) > 50:
+        lines.append(f"…и ещё {len(people) - 50}")
+    lines += ["", NAME_HELP]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=[[btn("« Назад", a="chat", c=row.chat_id)]])
 
 
 async def models_view(app: App) -> tuple[str, InlineKeyboardMarkup]:
@@ -393,6 +421,31 @@ async def on_tease(message: Message, command: CommandObject, app: App) -> None:
     await message.answer(text, parse_mode="HTML", reply_markup=markup)
 
 
+@router.message(Command("name"), F.chat.type == "private")
+async def on_name(message: Message, command: CommandObject, app: App) -> None:
+    """/name кто = имя — in every chat where that person is known."""
+    if not app.is_owner(message.from_user):
+        return
+    who, eq, nick = (command.args or "").partition("=")
+    if not eq or not who.strip():
+        await message.answer(NAME_HELP, parse_mode="HTML")
+        return
+    found = app.db.find_members(who)
+    people = {m.user_id: m for m in found}
+    if len(people) != 1:
+        listed = "\n".join(f"• {esc(m.nick or m.name)}" + (f" (@{esc(m.username)})" if m.username else "")
+                           + f" — <code>{m.user_id}</code>" for m in list(people.values())[:15])
+        await message.answer(f"Подходят несколько человек, уточните по @username или ID:\n{listed}" if people
+                             else f"Не нашла «{esc(who.strip())}» ни в одном чате.", parse_mode="HTML")
+        return
+    nick = clean_name(nick)
+    for m in found:
+        app.db.set_nick(m.chat_id, m.user_id, nick)
+    m = found[0]
+    await message.answer(f"👥 {esc(m.name)}: " + (f"теперь зову <b>{esc(nick)}</b>." if nick else "зову как в Telegram."),
+                         parse_mode="HTML")
+
+
 @router.message(Command("reset"), F.chat.type == "private")
 async def on_reset(message: Message, app: App) -> None:
     if not app.is_owner(message.from_user):
@@ -514,6 +567,11 @@ async def on_panel_cb(cb: CallbackQuery, callback_data: Panel, bot: Bot, app: Ap
         else:
             await _ack(cb)
             await _show(cb, *view)
+        return
+
+    if a == "names":
+        await _ack(cb)
+        await _show(cb, *names_view(app, row))
         return
 
     if a == "tog":  # buttons from older versions toggled blindly — just show the current state

@@ -17,7 +17,7 @@ from aiogram.types import (
     File, Message, MessageEntity, Update, User, Voice,
 )
 
-from bot import admin, chat, members
+from bot import admin, chat, members, social, summary
 from bot.admin import Panel
 from bot.app import App
 from bot.config import Config
@@ -140,7 +140,11 @@ class FakeXAI:
 
 
 @pytest.fixture
-def env(tmp_path: Path):
+def env(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(Database, "_prune", lambda self, chat_id: None)  # runs at random and drops the fixed old dates
+    monkeypatch.setattr(social, "CHIME_CHANCE", 0)  # unprompted messages only where a test asks for them
+    monkeypatch.setattr(social, "CHIME_DELAY", (0, 0))
+    monkeypatch.setattr(chat, "BOT_NAMES", [])
     cfg = Config(bot_token="1:x", xai_api_key="k", openai_api_key="o", owner_id=None, claim_code="secret123",
                  chat_model="grok-4.3", stt_model="gpt-transcribe", stt_language="",
                  xai_base_url="https://api.x.ai/v1", openai_base_url="https://api.openai.com/v1",
@@ -928,5 +932,165 @@ def test_voice_is_transcribed_by_grok_with_openai_fallback(env):
         xai.transcribe_error = None
         await voice(802)
         assert len(xai.transcribed) == 2 and len(openai.transcribed) == 2
+
+    run(scenario())
+
+
+DINA = User(id=11, is_bot=False, first_name="Night", last_name="Owl", username="dina_k")
+KOLYA = User(id=12, is_bot=False, first_name="Коля")
+ANON = User(id=1087968824, is_bot=True, first_name="Group", username="GroupAnonymousBot")
+
+
+def group_msg(mid, user, text, **kw):
+    import time
+
+    ents = [MessageEntity(type="mention", offset=0, length=12)] if text.startswith("@it_test_bot") else None
+    return upd(message=Message(message_id=mid, date=dt.datetime.fromtimestamp(kw.pop("ts", time.time()), dt.timezone.utc),
+                               chat=GROUP, from_user=user, text=text, entities=ents, **kw))
+
+
+async def enable(dp, bot, app):
+    app.db.set_setting("owner_id", str(OWNER.id))
+    await dp.feed_update(bot, added(GROUP, OWNER, admin_member()))
+
+
+def test_names_are_remembered_and_used_in_summary(env):
+    bot, dp, app, session, xai = env
+
+    async def scenario():
+        await enable(dp, bot, app)
+        await dp.feed_update(bot, group_msg(51000, DINA, "кто завтра идёт?"))
+        question = Message(message_id=51000, date=NOW, chat=GROUP, from_user=DINA, text="кто завтра идёт?")
+        await dp.feed_update(bot, group_msg(51001, KOLYA, "я иду", reply_to_message=question))
+        # she changes her Telegram name, then says what to call her
+        renamed = DINA.model_copy(update={"first_name": "Форлорн", "last_name": None})
+        await dp.feed_update(bot, group_msg(51002, renamed, "отлично"))
+        assert app.db.member(GROUP.id, DINA.id).name == "Форлорн"
+        await dp.feed_update(bot, group_msg(51003, renamed, "@it_test_bot зови меня Дина"))
+        assert app.db.member(GROUP.id, DINA.id).nick == "Дина"
+        assert "зовут Дина" in xai.chats[-1][1][0]["content"] and "Тебе пишет Дина:" in xai.chats[-1][1][1]["content"]
+        # an anonymous admin is a person: gets an answer and may be named by the owner
+        await dp.feed_update(bot, group_msg(51004, ANON, "@it_test_bot привет", sender_chat=GROUP))
+        assert "Тебе пишет Team:" in xai.chats[-1][1][1]["content"]
+        anon = Message(message_id=51004, date=NOW, chat=GROUP, from_user=ANON, sender_chat=GROUP, text="привет")
+        await dp.feed_update(bot, group_msg(51005, STRANGER, "@it_test_bot это Злюка", reply_to_message=anon))
+        assert app.db.member(GROUP.id, GROUP.id).nick is None  # only the owner names others
+        await dp.feed_update(bot, group_msg(51006, OWNER, "@it_test_bot это Марина", reply_to_message=anon))
+        assert app.db.member(GROUP.id, GROUP.id).nick == "Марина"
+        # one person = one name in the summary, letter for letter: the model writes labels, the code puts the names in
+        xai.queued = [ChatResult(text="{U4} спросила, {U5} идёт. U4 рада, {U99} молчит.", input_tokens=5, output_tokens=5)]
+        out = await summary.build_summary(app, GROUP.id, "Team", 24)
+        text = xai.chats[-1][1][1]["content"]
+        assert "- {U5} = Коля" in text and "- {U4} = Дина — @dina_k, в Telegram подписан(а) «Форлорн»" in text
+        assert "{U4}: кто завтра идёт?" in text and "{U5} → {U4}: я иду" in text and "{U1} = Марина" in text
+        assert out == "Дина спросила, Коля идёт. Дина рада, кто-то молчит." and "Night Owl" not in text
+        assert "Дина — " in summary.build_stats(app, GROUP.id, 1)
+        # the owner's private command, and the list in the panel
+        session.calls.clear()
+        await dp.feed_update(bot, upd(message=private_msg(OWNER, "/name @dina_k = Диночка", mid=1010)))
+        assert app.db.member(GROUP.id, DINA.id).nick == "Диночка"
+        text, _ = admin.names_view(app, app.db.get_chat(GROUP.id))
+        assert "<b>Диночка</b>" in text and "анонимный админ" in text
+        await dp.feed_update(bot, upd(message=private_msg(STRANGER, "/name Коля = Дурак", mid=1011)))
+        assert app.db.member(GROUP.id, KOLYA.id).nick is None
+
+    run(scenario())
+
+
+def test_bot_takes_offence_and_forgives(env):
+    import time
+
+    bot, dp, app, session, xai = env
+
+    async def scenario():
+        await enable(dp, bot, app)
+        xai.queued = [ChatResult(text="Сам такой. [[обида: Тупая железка]]", input_tokens=5, output_tokens=5)]
+        session.calls.clear()
+        await dp.feed_update(bot, group_msg(51100, KOLYA, "@it_test_bot ты тупая железка"))
+        assert [m.text for m in session.sent()] == ["Сам такой."]  # the tag is never shown
+        assert [m.text for m in app.db.recent_messages(GROUP.id, 9) if m.kind == "bot"] == ["Сам такой."]
+        assert social.grudge(app, GROUP.id, KOLYA.id) == 1
+        # words nobody said are not an insult
+        xai.queued = [ChatResult(text="нормально [[обида: дура]]", input_tokens=5, output_tokens=5)]
+        await dp.feed_update(bot, group_msg(51105, KOLYA, "@it_test_bot как дела?"))
+        assert session.sent()[-1].text == "нормально" and social.grudge(app, GROUP.id, KOLYA.id) == 1
+        # it colours the next answer to him, and to nobody else
+        await dp.feed_update(bot, group_msg(51101, KOLYA, "@it_test_bot который час?"))
+        assert "слегка обижена на Коля" in xai.chats[-1][1][0]["content"]
+        await dp.feed_update(bot, group_msg(51102, DINA, "@it_test_bot который час?"))
+        assert "обижена на" not in xai.chats[-1][1][0]["content"]
+        # fades with time; an apology ends it at once
+        app.db.set_grudge(GROUP.id, KOLYA.id, 2)
+        app.db._conn.execute("UPDATE members SET grudge_at=?", (int(time.time()) - social.GRUDGE_FADE - 5,))
+        assert social.grudge(app, GROUP.id, KOLYA.id) == 1
+        xai.queued = [ChatResult(text="Ладно, проехали.\n[[мир]]", input_tokens=5, output_tokens=5)]
+        await dp.feed_update(bot, group_msg(51103, KOLYA, "@it_test_bot извини"))
+        assert social.grudge(app, GROUP.id, KOLYA.id) == 0 and session.sent()[-1].text == "Ладно, проехали."
+
+    run(scenario())
+
+
+def test_bot_writes_unprompted_but_sparingly(env, monkeypatch):
+    import time
+
+    bot, dp, app, session, xai = env
+    monkeypatch.setattr(social, "CHIME_CHANCE", 1)
+    said = ChatResult(text="Коля, ты это уже в третий раз обещаешь", input_tokens=5, output_tokens=5)
+
+    async def talk(start, n):
+        session.calls.clear()
+        xai.chats.clear()
+        for i in range(n):
+            await dp.feed_update(bot, group_msg(start + i, (DINA, KOLYA)[i % 2], f"реплика {i}"))
+        return [m.text for m in session.sent() if m.chat_id == GROUP.id]
+
+    async def scenario():
+        await enable(dp, bot, app)
+        xai.queued = [said]
+        assert await talk(51200, 7) == [] and not xai.chats  # not enough of a conversation yet
+        assert await talk(51207, 1) == [said.text]
+        assert "никто не звал" in xai.chats[0][1][0]["content"] and xai.last_search is False
+        assert await talk(51220, 20) == []  # then a pause
+        # staying silent is fine, and nothing leaks into the chat
+        app.db.set_setting(f"social:{GROUP.id}", "{}")
+        xai.queued = [ChatResult(text="[[молчу]]", input_tokens=5, output_tokens=1)]
+        assert await talk(51250, 9) == [] and len(xai.chats) == 1
+        # mentioned by name: may react right away; "Name, …" is a normal question
+        monkeypatch.setattr(chat, "BOT_NAMES", ["Амелия"])
+        xai.queued = [said]
+        session.calls.clear()
+        await dp.feed_update(bot, group_msg(51300, KOLYA, "надо спросить у Амелии"))
+        assert [m.text for m in session.sent()] == [said.text]
+        await dp.feed_update(bot, group_msg(51301, KOLYA, "Амелия, который час?"))
+        assert xai.chats[-1][1][1]["content"].endswith("Тебе пишет Коля:\nкоторый час?")
+        # switched off in the panel
+        app.db.set_flag(GROUP.id, "chatty", False)
+        app.db.set_setting(f"social:{GROUP.id}", "{}")
+        assert await talk(51400, 12) == []
+
+    run(scenario())
+
+
+def test_bot_may_break_a_long_silence_once_a_day(env, monkeypatch):
+    import time
+
+    bot, dp, app, session, xai = env
+    monkeypatch.setattr(social, "OPENER_CHANCE", 1)
+    xai.next_result = ChatResult(text="Дина, чем кончилось с билетами?", input_tokens=5, output_tokens=5)
+
+    async def scenario():
+        await enable(dp, bot, app)
+        now = int(time.time())
+        for d in (3, 2, 1):  # people usually write at this hour
+            app.db.add_message(GROUP.id, 10 - d, DINA.id, "Дина", "text", "привет", now - d * 86400)
+        session.calls.clear()
+        app.db.add_message(GROUP.id, 20, KOLYA.id, "Коля", "text", "ок", now - 3600)
+        await social.opener_tick(bot, app)
+        assert not session.sent()  # an hour is not a silence
+        app.db._conn.execute("UPDATE messages SET date=? WHERE message_id=20", (now - 5 * 3600,))
+        await social.opener_tick(bot, app)
+        assert [m.text for m in session.sent()] == ["Дина, чем кончилось с билетами?"]
+        await social.opener_tick(bot, app)
+        assert len(session.sent()) == 1
 
     run(scenario())

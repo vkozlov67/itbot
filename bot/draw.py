@@ -16,7 +16,7 @@ from aiogram.utils.chat_action import ChatActionSender
 
 from .apis import APIError
 from .app import App, send_reply, thread_id
-from .chat import TG_DOWNLOAD_LIMIT, _alert_if_account_problem, addressed, author_of
+from .chat import TG_DOWNLOAD_LIMIT, _alert_if_account_problem, addressed, display_name
 from .textutil import esc
 
 log = logging.getLogger(__name__)
@@ -271,7 +271,7 @@ async def draw(bot: Bot, app: App, message: Message, req: DrawRequest) -> None:
                                        parse_mode="HTML", **params)
     what = "отредактировала фото" if req.source else "нарисовала картинку"
     app.db.add_message(chat_id, sent.message_id, app.me.id, "Бот", "photo",
-                       f"({what} по просьбе {author_of(message)}: {req.prompt[:300]})", int(sent.date.timestamp()))
+                       f"({what} по просьбе {display_name(app, message)}: {req.prompt[:300]})", int(sent.date.timestamp()))
 
 
 async def make_video(bot: Bot, app: App, message: Message, req: DrawRequest) -> None:
@@ -325,4 +325,4 @@ async def make_video(bot: Bot, app: App, message: Message, req: DrawRequest) -> 
                                        parse_mode="HTML", **params)
     what = "оживила фото в видео" if req.source else "сняла видео"
     app.db.add_message(chat_id, sent.message_id, app.me.id, "Бот", "video",
-                       f"({what} по просьбе {author_of(message)}: {req.prompt[:300]})", int(sent.date.timestamp()))
+                       f"({what} по просьбе {display_name(app, message)}: {req.prompt[:300]})", int(sent.date.timestamp()))

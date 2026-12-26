@@ -48,6 +48,7 @@ class Config:
     context_messages: int
     max_parallel_requests: int
     stt_provider: str = "xai"  # "xai" (Grok, OpenAI as fallback) or "openai"
+    bot_names: tuple[str, ...] = ()  # names the bot answers to besides its Telegram name ("Амелия")
     hard_model: str = "grok-4.7"  # stronger model for hard questions; "" = off
     image_model: str = "grok-imagine-image-2.0"
     video_model: str = "grok-imagine-video-1.5-lite"
@@ -83,6 +84,7 @@ class Config:
             owner_id=int(owner_raw) if owner_raw else None,
             claim_code=os.environ.get("CLAIM_CODE", "").strip(),
             chat_model=os.environ.get("CHAT_MODEL", "").strip() or "grok-4.3",
+            bot_names=tuple(n.strip() for n in os.environ.get("BOT_NAMES", "").split(",") if n.strip()),
             hard_model=os.environ.get("HARD_MODEL", "grok-4.7").strip(),
             stt_model=os.environ.get("STT_MODEL", "").strip() or "gpt-transcribe",
             stt_language=os.environ.get("STT_LANGUAGE", "").strip(),

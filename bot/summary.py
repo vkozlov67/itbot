@@ -15,6 +15,8 @@ from aiogram.utils.chat_action import ChatActionSender
 
 from .apis import APIError
 from .app import App, send_reply, thread_id
+from . import social
+from .people import Roster
 from .chat import _alert_if_account_problem, _history_block, _tz, addressed
 from .textutil import md_to_html, split_text
 from .db import StoredMessage
@@ -44,13 +46,19 @@ STATS_RE = re.compile(
 )
 
 PROMPT = """Ты — {name}, девушка, участница Telegram-чата «{title}». О себе говоришь в женском роде.
-Сделай саммари переписки за {period}. Пиши по-русски, живо, но информативно и по делу.
+Сделай саммари переписки за {period}. Пиши по-русски, живым человеческим языком, но нейтрально: пересказывай, что было, без оценок людей, морали и чьей-либо стороны.
 Формат:
 **🗞 Итоги {period_title}**
 - 3–8 главных тем: в каждой коротко суть и кто что сказал (по именам).
 - Договорённости, планы, решения — если были.
 - Полезные ссылки и находки — если были.
 - Одной строкой — самое смешное или яркое, если было.
+Имена — самое важное, здесь нельзя ошибаться:
+- Вместо имени всегда пиши метку участника из списка в фигурных скобках, например {{U1}}: имя подставится само. Само имя, ник или его перевод рядом не пиши — нигде, даже в заголовке темы.
+- Имя подставится в именительном падеже, поэтому строй фразу под него: «{{U1}} рассказала {{U2}}…» плохо, «{{U1}} рассказала, {{U2}} ответил…» хорошо. Род глагола выбирай по имени и по тому, как человек пишет о себе; если непонятно — перестрой фразу без рода.
+- Автор реплики — тот, чья метка стоит перед двоеточием. «А → Б» значит, что А отвечает Б. «Переслано от» — это чужие слова, не приписывай их тому, кто переслал.
+- «Ты» — это твои собственные реплики, о них пиши «я».
+- Кого упоминают в разговоре, но нет в списке, — тот не участник: назови его как в переписке. Не уверена, кто это сказал или сделал, — пиши без имени.
 Опирайся только на переписку, ничего не выдумывай. Не пересказывай каждое сообщение. Голосовые уже расшифрованы.
 {extra}Не больше ~{limit} символов. Простой Markdown: **жирный**, списки через «- », без таблиц и заголовков #."""
 WEEK_EXTRA = ("- 🏆 Сообщение недели: дословно процитируй одно самое смешное или меткое сообщение участника "
@@ -113,17 +121,22 @@ async def build_summary(app: App, chat_id: int, title: str, hours: int) -> str |
         return None
     period, period_title = _period(hours)
     week = hours >= 96
-    history = _history_block(app, msgs, budget=WEEK_CHAR_BUDGET if week else SUMMARY_CHAR_BUDGET)
+    roster = Roster(app.db.members(chat_id))
+    ids = {m.user_id for m in msgs if m.user_id is not None and m.kind not in ("bot", "summary")}
+    labels = roster.labels(ids)
+    people = roster.lines(ids, limit=200, labels=labels)
+    history = _history_block(app, msgs, budget=WEEK_CHAR_BUDGET if week else SUMMARY_CHAR_BUDGET, labels=labels)
     items = [
         {"role": "system", "content": PROMPT.format(name=app.me.first_name, title=title, period=period,
                                                     period_title=period_title, extra=WEEK_EXTRA if week else "",
                                                     limit=3500 if week else 2500)},
-        {"role": "user", "content": f"Переписка за {period} (время — {app.cfg.timezone}):\n{history}"},
+        {"role": "user", "content": f"Участники (метка = имя):\n{people}\n\n"
+                                    f"Переписка за {period} (время — {app.cfg.timezone}):\n{history}"},
     ]
     async with app.sem:
         result = await app.xai.respond(app.chat_model(), items, search=False)
     app.db.add_usage(chat_id, llm_requests=1, input_tokens=result.input_tokens, output_tokens=result.output_tokens)
-    return result.text or None
+    return roster.fill(result.text, labels) or None
 
 
 async def _send(bot: Bot, app: App, chat_id: int, text: str, reply_to: Message | None) -> None:
@@ -199,7 +212,8 @@ def build_stats(app: App, chat_id: int, days: int) -> str | None:
     def key(m: StoredMessage) -> str:
         return str(m.user_id) if m.user_id is not None else m.author
 
-    names = {key(m): m.author for m in people}  # latest name wins
+    roster = Roster(app.db.members(chat_id))
+    names = {key(m): roster.name(m.user_id, m.author) for m in people}
     counts = Counter(key(m) for m in people)
     lines = [f"**📊 Статистика чата за {_stats_period(days)}**",
              f"💬 Сообщений: **{len(people)}** от **{len(counts)}** участников", ""]
@@ -319,6 +333,7 @@ async def scheduler(bot: Bot, app: App) -> None:
         try:
             await daily_tick(bot, app)
             await weekly_tick(bot, app)
+            await social.opener_tick(bot, app)
         except Exception:  # never let the loop die
             log.exception("summary scheduler tick failed")
         await asyncio.sleep(60)

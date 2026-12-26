@@ -60,6 +60,7 @@ async def main() -> None:
     tts = (ElevenLabsTTS(cfg.elevenlabs_api_key, model=cfg.elevenlabs_model, voice_id=cfg.elevenlabs_voice_id)
            if cfg.elevenlabs_api_key else None)
     bot = create_bot(cfg.bot_token)
+    chat.BOT_NAMES[:] = cfg.bot_names
     try:
         me = await bot.get_me()
         app = App(cfg=cfg, db=db, xai=xai, stt=stt, me=me, sem=asyncio.Semaphore(cfg.max_parallel_requests),
