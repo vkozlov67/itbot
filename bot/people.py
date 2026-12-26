@@ -52,8 +52,6 @@ class Member:
     name: str
     username: str | None
     nick: str | None
-    grudge: int
-    grudge_at: int
     seen_at: int
 
 

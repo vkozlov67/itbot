@@ -50,8 +50,6 @@ CREATE TABLE IF NOT EXISTS members (
     name      TEXT    NOT NULL,
     username  TEXT,
     nick      TEXT,
-    grudge    INTEGER NOT NULL DEFAULT 0,
-    grudge_at INTEGER NOT NULL DEFAULT 0,
     seen_at   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chat_id, user_id)
 );
@@ -156,6 +154,10 @@ class Database:
         for col in ("images", "videos", "tts_count"):
             if col not in usage_cols:
                 self._conn.execute(f"ALTER TABLE usage ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+        member_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(members)")}
+        for col in ("grudge", "grudge_at"):  # the bot no longer takes offence
+            if col in member_cols:
+                self._conn.execute(f"ALTER TABLE members DROP COLUMN {col}")
         if "reply_to" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}:
             self._conn.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER")
             # First start with members: anonymous admins get the group's own id, and everyone seen so far is remembered.
@@ -317,10 +319,6 @@ class Database:
     def set_nick(self, chat_id: int, user_id: int, nick: str | None) -> None:
         self._conn.execute("UPDATE members SET nick=? WHERE chat_id=? AND user_id=?", (nick or None, chat_id, user_id))
 
-    def set_grudge(self, chat_id: int, user_id: int, level: int) -> None:
-        self._conn.execute("UPDATE members SET grudge=?, grudge_at=? WHERE chat_id=? AND user_id=?",
-                           (level, int(time.time()), chat_id, user_id))
-
     # ---------- message history ----------
     def add_message(
         self,
@@ -396,9 +394,8 @@ class Database:
         return self._conn.execute("SELECT COUNT(*) FROM messages WHERE chat_id=?", (chat_id,)).fetchone()[0]
 
     def clear_history(self, chat_id: int) -> None:
-        """Forget the conversation and old grudges; names stay."""
+        """Forget the conversation; names stay."""
         self._conn.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
-        self._conn.execute("UPDATE members SET grudge=0 WHERE chat_id=?", (chat_id,))
 
     # ---------- usage ----------
     def add_usage(

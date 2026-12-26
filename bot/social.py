@@ -1,7 +1,6 @@
-"""The bot as a person in the chat: takes offence and forgives, joins conversations, sometimes starts one.
+"""The bot as a person in the chat: joins conversations, sometimes starts one.
 
-The model marks its own reply with a hidden tag when it was insulted or made peace; the tag is cut off and kept as
-a per-member grudge that fades by itself. Unprompted messages are rationed per chat, and the model may stay silent."""
+Unprompted messages are rationed per chat, and the model may stay silent."""
 from __future__ import annotations
 
 import asyncio
@@ -23,49 +22,6 @@ from .people import Roster
 from .textutil import md_to_html
 
 log = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------- mood
-GRUDGE_MAX = 3
-GRUDGE_FADE = 6 * 3600  # seconds to cool down by one level
-MARKS_RE = re.compile(r"\s*\[\[\s*(обида|мир|молчу)\s*(?::\s*([^\[\]]*))?\]\]\s*", re.I)
-MOODS = {
-    1: "Ты слегка обижена на {name}: недавно от этого человека прилетела грубость. Это чувствуется: язвишь, дуешься, тепла нет, но на вопросы отвечаешь.",
-    2: "Ты обижена на {name}: тебя оскорбляли. Отвечай холодно и колко, припоминай, за что обижена, и дай понять, что ждёшь извинений.",
-    3: "Ты сильно обижена на {name}: тебя оскорбляли не раз. Отвечай одной ледяной фразой; на болтовню можешь отказаться "
-       "отвечать, пока не извинятся. На серьёзный вопрос всё же ответь — сухо.",
-}
-MARKS_NOTE = ("\nСлужебные метки (их никто не видит, не упоминай их). Если в последнем сообщении собеседник всерьёз "
-              "оскорбил именно тебя — добавь в самом конце ответа [[обида: его обидные слова дословно]]. Если ты обижена, а собеседник извинился "
-              "и ты приняла извинения, пусть и ворча, — добавь [[мир]]. Подколы, шутки, критика ответа обычные вопросы и ругань не в твой адрес — не обида.")
-
-
-def grudge(app: App, chat_id: int, user_id: int | None) -> int:
-    m = app.db.member(chat_id, user_id) if user_id is not None else None
-    if m is None or not m.grudge:
-        return 0
-    return max(0, m.grudge - int(time.time() - m.grudge_at) // GRUDGE_FADE)
-
-
-def mood_note(app: App, chat_id: int, user_id: int | None, name: str) -> str:
-    level = grudge(app, chat_id, user_id)
-    return MARKS_NOTE + (("\n" + MOODS[level].format(name=name)) if level else "")
-
-
-def _plain(text: str) -> str:
-    return " ".join(re.findall(r"\w+", text.casefold().replace("ё", "е")))
-
-
-def settle(app: App, chat_id: int, user_id: int | None, text: str, said: str) -> str:
-    """Take the hidden tags out of a reply and remember what they mean. An insult counts only if its words really
-    are in what the person `said`: the model sometimes takes offence at "how are you"."""
-    found = [(kind.lower(), quote) for kind, quote in MARKS_RE.findall(text or "")]
-    marks = {kind for kind, quote in found if kind != "обида" or (_plain(quote) and _plain(quote) in _plain(said))}
-    if user_id is not None and marks & {"обида", "мир"}:
-        level = min(GRUDGE_MAX, grudge(app, chat_id, user_id) + 1) if "обида" in marks else 0
-        app.db.set_grudge(chat_id, user_id, level)
-        log.info("grudge in %s against %s: %d", chat_id, user_id, level)
-    return MARKS_RE.sub(" ", text or "").strip() if found else (text or "")
-
 
 # ---------------------------------------------------------------- unprompted messages
 CHIME_CHANCE = 0.12  # per message of a lively conversation
@@ -114,9 +70,6 @@ async def _think(app: App, row: ChatRow, note: str) -> str:
                             now=datetime.now(_tz(app)).strftime("%d.%m.%Y %H:%M"))
     if people := roster.lines({m.user_id for m in history if m.user_id is not None}):
         system += f"Участники чата:\n{people}\n"
-    sore = [roster.names[uid] for uid in roster.members if grudge(app, row.chat_id, uid)]
-    if sore:
-        system += f"Ты сейчас в обиде на: {', '.join(sore)}.\n"
     items = [{"role": "system", "content": system + note},
              {"role": "user", "content": "Чат сейчас («А → Б» — А отвечает Б, «Ты» — твои реплики):\n"
                                          + _history_block(app, history)}]

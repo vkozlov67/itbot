@@ -616,7 +616,7 @@ def test_same_names_are_told_apart():
     from bot.people import Member, Roster
 
     def m(uid, name, username=None, nick=None):
-        return Member(-1, uid, name, username, nick, 0, 0, uid)
+        return Member(-1, uid, name, username, nick, uid)
 
     r = Roster([m(1, "Саша", "sasha_a"), m(2, "x", None, "саша"), m(3, "Дина")])
     assert (r.name(1, ""), r.name(2, ""), r.name(3, "")) == ("Саша (@sasha_a)", "саша #002", "Дина")

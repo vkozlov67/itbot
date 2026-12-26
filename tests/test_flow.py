@@ -997,37 +997,34 @@ def test_names_are_remembered_and_used_in_summary(env):
     run(scenario())
 
 
-def test_bot_takes_offence_and_forgives(env):
-    import time
-
+def test_bot_never_sulks(env):
     bot, dp, app, session, xai = env
 
     async def scenario():
         await enable(dp, bot, app)
-        xai.queued = [ChatResult(text="Сам такой. [[обида: Тупая железка]]", input_tokens=5, output_tokens=5)]
-        session.calls.clear()
         await dp.feed_update(bot, group_msg(51100, KOLYA, "@it_test_bot ты тупая железка"))
-        assert [m.text for m in session.sent()] == ["Сам такой."]  # the tag is never shown
-        assert [m.text for m in app.db.recent_messages(GROUP.id, 9) if m.kind == "bot"] == ["Сам такой."]
-        assert social.grudge(app, GROUP.id, KOLYA.id) == 1
-        # words nobody said are not an insult
-        xai.queued = [ChatResult(text="нормально [[обида: дура]]", input_tokens=5, output_tokens=5)]
-        await dp.feed_update(bot, group_msg(51105, KOLYA, "@it_test_bot как дела?"))
-        assert session.sent()[-1].text == "нормально" and social.grudge(app, GROUP.id, KOLYA.id) == 1
-        # it colours the next answer to him, and to nobody else
         await dp.feed_update(bot, group_msg(51101, KOLYA, "@it_test_bot который час?"))
-        assert "слегка обижена на Коля" in xai.chats[-1][1][0]["content"]
-        await dp.feed_update(bot, group_msg(51102, DINA, "@it_test_bot который час?"))
-        assert "обижена на" not in xai.chats[-1][1][0]["content"]
-        # fades with time; an apology ends it at once
-        app.db.set_grudge(GROUP.id, KOLYA.id, 2)
-        app.db._conn.execute("UPDATE members SET grudge_at=?", (int(time.time()) - social.GRUDGE_FADE - 5,))
-        assert social.grudge(app, GROUP.id, KOLYA.id) == 1
-        xai.queued = [ChatResult(text="Ладно, проехали.\n[[мир]]", input_tokens=5, output_tokens=5)]
-        await dp.feed_update(bot, group_msg(51103, KOLYA, "@it_test_bot извини"))
-        assert social.grudge(app, GROUP.id, KOLYA.id) == 0 and session.sent()[-1].text == "Ладно, проехали."
+        system = xai.chats[-1][1][0]["content"]
+        assert "Тебя невозможно обидеть" in system and "не припоминай" in system
+        assert "обижена на" not in system and "[[обида" not in system  # nothing is held against him
 
     run(scenario())
+
+
+def test_old_grudges_are_dropped_from_the_database(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    db = Database(path)
+    db.remember_member(GROUP.id, KOLYA.id, "Коля", "kolya")
+    db.set_nick(GROUP.id, KOLYA.id, "Николай")
+    db._conn.execute("ALTER TABLE members ADD COLUMN grudge INTEGER NOT NULL DEFAULT 0")
+    db._conn.execute("ALTER TABLE members ADD COLUMN grudge_at INTEGER NOT NULL DEFAULT 0")
+    db._conn.execute("UPDATE members SET grudge=3")
+    db.close()
+    for _ in range(2):  # the second start finds nothing to do
+        db = Database(path)
+        m = db.member(GROUP.id, KOLYA.id)
+        assert (m.name, m.nick, m.username) == ("Коля", "Николай", "kolya") and not hasattr(m, "grudge")
+        db.close()
 
 
 def test_bot_writes_unprompted_but_sparingly(env, monkeypatch):
