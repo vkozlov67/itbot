@@ -977,13 +977,21 @@ def test_names_are_remembered_and_used_in_summary(env):
         assert app.db.member(GROUP.id, GROUP.id).nick is None  # only the owner names others
         await dp.feed_update(bot, group_msg(51006, OWNER, "@it_test_bot это Марина", reply_to_message=anon))
         assert app.db.member(GROUP.id, GROUP.id).nick == "Марина"
-        # one person = one name in the summary, letter for letter: the model writes labels, the code puts the names in
-        xai.queued = [ChatResult(text="{U4} спросила, {U5} идёт. U4 рада, {U99} молчит.", input_tokens=5, output_tokens=5)]
+        # … or without a reply, by how the person is signed; again the owner only
+        await dp.feed_update(bot, group_msg(51007, STRANGER, "@it_test_bot Марина это Злюка"))
+        assert app.db.member(GROUP.id, GROUP.id).nick == "Марина"
+        app.db.set_nick(GROUP.id, GROUP.id, None)
+        await dp.feed_update(bot, group_msg(51008, OWNER, "@it_test_bot Team это Марина, запомни"))
+        assert app.db.member(GROUP.id, GROUP.id).nick == "Марина" and "это Марина. Ты запомнила" in xai.chats[-1][1][0]["content"]
+        # one person = one name in the summary, letter for letter: Latin names go as labels
+        # and the code puts them in; Russian ones go as they are, so that the model can decline them
+        xai.queued = [ChatResult(text="Дина спросила у Коли, {U1} молчит. U1 рад, {U99} тоже.", input_tokens=5, output_tokens=5)]
         out = await summary.build_summary(app, GROUP.id, "Team", 24)
         text = xai.chats[-1][1][1]["content"]
-        assert "- {U5} = Коля" in text and "- {U4} = Дина — @dina_k, в Telegram подписан(а) «Форлорн»" in text
-        assert "{U4}: кто завтра идёт?" in text and "{U5} → {U4}: я иду" in text and "{U1} = Марина" in text
-        assert out == "Дина спросила, Коля идёт. Дина рада, кто-то молчит." and "Night Owl" not in text
+        assert "\n- Коля" in text and "- Дина — @dina_k, в Telegram подписан(а) «Форлорн»" in text
+        assert "Дина: кто завтра идёт?" in text and "Коля → Дина: я иду" in text
+        assert "- Марина — " in text and "название чата «Team»" in text and "Team: " not in text and "- {U1} = Owner" in text
+        assert out == "Дина спросила у Коли, Owner молчит. Owner рад, кто-то тоже." and "Night Owl" not in text
         assert "Дина — " in summary.build_stats(app, GROUP.id, 1)
         # the owner's private command, and the list in the panel
         session.calls.clear()

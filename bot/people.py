@@ -74,8 +74,10 @@ class Roster:
         return self.names.get(user_id, "") if user_id in self.names else clean_name(fallback) or "Неизвестный"
 
     def labels(self, ids: set[int]) -> dict[int, str]:
-        """{user_id: "{U1}"}: stand-ins for names in texts where a name must come back letter for letter."""
-        return {uid: f"{{U{i}}}" for i, uid in enumerate(sorted(ids & set(self.names)), 1)}
+        """{user_id: "{U1}"}: stand-ins for names that must come back letter for letter: the model turns "Vladimir" into
+        "Владимир". Plain Russian names go without: the model has to see them to decline them and get the gender right."""
+        odd = [uid for uid in sorted(ids & set(self.names)) if not re.fullmatch(r"[А-Яа-яЁё]+(?:[ -][А-Яа-яЁё]+)*", self.names[uid])]
+        return {uid: f"{{U{i}}}" for i, uid in enumerate(odd, 1)}
 
     def fill(self, text: str, labels: dict[int, str]) -> str:
         """Put the names back in place of the labels."""
@@ -88,10 +90,13 @@ class Roster:
         out = []
         for m in people:
             notes = [f"@{m.username}"] if m.username else []
-            if m.nick and m.nick != m.name:
-                notes.append(f"в Telegram подписан(а) «{m.name}»")
-            if m.user_id == m.chat_id:
+            if m.user_id == m.chat_id and m.nick:
+                notes.append(f"пишет анонимно, и Telegram ставит вместо имени название чата «{m.name}»; если так называют "
+                             f"человека, речь о том, чьё имя {m.nick}")
+            elif m.user_id == m.chat_id:
                 notes.append("анонимный админ, пишет от имени чата")
+            elif m.nick and m.nick != m.name:
+                notes.append(f"в Telegram подписан(а) «{m.name}»")
             label = f"{labels[m.user_id]} = " if labels and m.user_id in labels else ""
             out.append(f"- {label}{self.names[m.user_id]}" + (f" — {', '.join(notes)}" if notes else ""))
         return "\n".join(out)
@@ -104,8 +109,12 @@ _LEAD = r"^\W*(?:(?:пожалуйста|привет|запомни|слуша�
 _END = r"\W*(?:пожалуйста|плиз)?\W*$"
 INTRO_RE = re.compile(_LEAD + r"меня\s+зовут\s+(?:просто\s+)?" + _NAME + _END, re.I)
 CALL_ME_RE = re.compile(_LEAD + r"(?:зови|зовите|называй|называйте)\s+меня\s+(?:просто\s+)?" + _NAME + _END, re.I)
-CALL_THEM_RE = re.compile(
-    _LEAD + r"(?:это|(?:его|е[её])\s+зовут|(?:зови|называй)\s+(?:его|е[её]))\s+(?:просто\s+)?" + _NAME + _END, re.I)
+# … or anything after the name, if it is clearly about remembering: "это Дина, запомни и называй её только так"
+_ASKED = r"(?:" + _END + r"|\s*[,.!;:—–-].*(?:запомни|называй|зови|понятно|поняла|ясно).*$)"
+_IS = r"(?:это|(?:его|е[её])\s+зовут|(?:зови|называй)\s+(?:его|е[её]))"
+CALL_THEM_RE = re.compile(_LEAD + _IS + r"\s+(?:просто\s+)?" + _NAME + _ASKED, re.I | re.S)
+MEMBER_IS_RE = re.compile(_LEAD + r"@?(?P<who>\S.{0,60}?)\s*(?:[—–-]\s*|\s)(?:это\s+|зовут\s+)(?:просто\s+)?" + _NAME + _ASKED,
+                          re.I | re.S)
 FORGET_RE = re.compile(_LEAD + r"забудь\s+(?:мо[её]\s+имя|как\s+меня\s+зовут)" + _END, re.I)
 _NOT_NAMES = {"как", "когда", "если", "так", "потом", "на", "не", "по", "в", "к", "с", "обратно", "снова", "ещё", "еще",
               "что", "кто", "никак", "просто", "все", "всё", "вот", "тут", "там", "это", "правда", "ложь", "бред",
@@ -114,7 +123,7 @@ _NOT_NAMES = {"как", "когда", "если", "так", "потом", "на"
 
 def _pick(pattern: re.Pattern[str], text: str, *, capital: bool = False) -> str | None:
     m = pattern.match(text or "")
-    if not m or "?" in text:
+    if not m or "?" in text[:m.end("name") + 2]:  # "это Дина?" asks, "это Дина, понятно?" tells
         return None
     name = clean_name(m["name"])
     words = name.split()
@@ -135,3 +144,13 @@ def own_name(text: str, *, to_bot: bool) -> str | None:
 def their_name(text: str) -> str | None:
     """"это Саша" / "его зовут Саша" said in reply to that person's message."""
     return _pick(CALL_THEM_RE, text, capital=True)
+
+
+def named_member(text: str, members: list[Member]) -> tuple[Member, str] | None:
+    """"Ночная Сова это Дина": the member called so in the chat and the name to use from now on."""
+    name, m = _pick(MEMBER_IS_RE, text, capital=True), MEMBER_IS_RE.match(text or "")
+    if not name or not m:
+        return None
+    who = clean_name(m["who"]).strip("«»\"'").casefold()
+    found = [x for x in members if who in {k.casefold() for k in (x.name, x.nick, x.username) if k}]
+    return (found[0], name) if len(found) == 1 else None

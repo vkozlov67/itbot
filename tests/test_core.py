@@ -609,7 +609,27 @@ def test_names_are_picked_only_from_introductions():
         assert own_name(text, to_bot=False) is None, text
     assert own_name("зови меня когда закончишь", to_bot=True) is None
     assert their_name("это Дина") == "Дина" and their_name("её зовут Дина") == "Дина"
-    assert their_name("это смешно") is None and their_name("это кто?") is None
+    assert their_name("это смешно") is None and their_name("это кто?") is None and their_name("это Дина?") is None
+    assert their_name("Это Дина, запомни и называй её только так, курица ты") == "Дина"
+    assert their_name("это Дина, правда красивая") is None
+
+
+def test_a_member_is_named_by_how_they_are_signed():
+    from bot.people import Member, named_member
+
+    people = [Member(-1, -1, "Дурдом имени Ди", None, None, 1), Member(-1, 2, "Мандарин", "spb3", None, 1),
+              Member(-1, 3, "Alex", None, None, 1), Member(-1, 4, "Alex", None, None, 1)]
+
+    def named(text):
+        found = named_member(text, people)
+        return found and (found[0].user_id, found[1])
+
+    assert named("Дурдом имени Ди это Дина, тебе понятно? Ну-ка покажи пример") == (-1, "Дина")
+    assert named("запомни, «Дурдом имени Ди» — это Дина") == (-1, "Дина")
+    assert named("Мандарин зовут Саша") == (2, "Саша") and named("@spb3 это Саша") == (2, "Саша")
+    for text in ("Мандарин это Саша?", "Мандарин это смешно", "Мандарин это Катастрофа, я не могу", "Кто-то это Саша",
+                 "Alex это Саша", "как зовут Мандарин?", "Мандарин это кто"):
+        assert named(text) is None, text
 
 
 def test_same_names_are_told_apart():
